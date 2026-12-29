@@ -1,5 +1,9 @@
-﻿#pragma once
+#pragma once
 
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <stack>
 #include <vector>
 
@@ -9,63 +13,75 @@
 
 namespace stack_server
 {
-    /// \brief A class representing a TCP server accepting and handling connections
+    /// \brief A class representing a TCP server accepting and handling connections.
+    ///
+    /// All handlers run on the single thread calling \ref start, so the state needs no locks.
     class TCPServer
     {
     public:
-
         /// \brief Constructor for TCPServer
-        /// \param[in] port The port number
+        /// \param[in] port The port number (0 lets the system choose a free one)
         /// \param[in] max_message_stack_size The maximum amount of messages in the stack
         /// \param[in] max_num_connections The maximum number of opened connections (excluding long polled ones)
-        /// \param[in] expired_connection_time The amount of seconds for a connection to expire on a new incoming connection
-        TCPServer(int port,
-                  int max_message_stack_size,
-                  int max_num_connections,
-                  double expired_connection_time);
+        /// \param[in] expired_connection_time The time after which a connection can be dropped in favour of a new one
+        TCPServer(std::uint16_t port,
+                  std::size_t max_message_stack_size,
+                  std::size_t max_num_connections,
+                  std::chrono::milliseconds expired_connection_time);
 
-        ///\brief Start the server
-        void start()
-        {
-            io_service_.run();
-        }
+        /// \brief Runs the server on the calling thread, until \ref stop is called
+        void start();
+
+        /// \brief Stops the server. Can be called from any thread.
+        void stop();
+
+        /// \brief Gets the port the server is listening on
+        std::uint16_t port() const;
 
     private:
-        /// \brief Remove all closed connections from a container
-        /// \param[in] connections The connections container
-        template <typename T>
-        static void remove_closed_connections(T& connections)
+        using connection_pointer = TCPConnection::connection_pointer;
+
+        /// \brief A push request waiting for space in the stack
+        struct WaitingPush
         {
-            auto it = connections.begin();
-            while (it != connections.end())
-            {
-                if ((*it)->is_closed())
-                {
-                    it = connections.erase(it);
-                }
-                else
-                {
-                    ++it;
-                }
-            }
-        }
+            connection_pointer connection; ///< The connection to answer
+            Message message;               ///< The message to store
+        };
 
-        /// \brief Completion handler for an accepted connection
-        /// \param[in] accepted_connection The accepted connection
-        /// \param[in] error_code The error code after accepting a new connection
-        void handle_connection(TCPConnection::connection_pointer accepted_connection, const boost::system::error_code& error_code);
+        /// \brief Accepts the next connection
+        void accept();
 
-        boost::asio::io_service io_service_;      ///< The service executing queued completion handlers
-        boost::asio::ip::tcp::acceptor acceptor_; ///< Accepting new socket connections.
+        /// \brief Admits an accepted connection or, if the server is busy, rejects it
+        void handle_connection(const connection_pointer& connection);
 
-        std::stack<std::vector<unsigned char>> message_stack_;             ///< The stack of received messages
-        std::vector<TCPConnection::connection_pointer> long_pop_polled_connections_;  ///< The long polled pop connections
-        std::vector<TCPConnection::connection_pointer> long_push_polled_connections_; ///< The long polled push connections
-        std::vector<TCPConnection::connection_pointer> connections_;                  ///< The current connections
+        /// \brief Handles a complete request
+        void handle_request(const connection_pointer& connection, RequestType request_type, Message message);
 
-        int max_message_stack_size_;              ///< The maximum size of \ref message_stack_
-        int max_num_connections_;                 ///< The maximum size of \ref connections_
-        double expired_connection_seconds_{10.0}; ///< The amount of seconds for a connection to expire on a new incoming connection if size of \ref connections_ is equal to \ref max_num_connections_ 
+        /// \brief Stores a message in the stack and confirms it to the client
+        void push_message(const connection_pointer& connection, Message message);
+
+        /// \brief Sends the top of the stack to the client. The message returns to the stack if it cannot be sent.
+        void pop_message(const connection_pointer& connection);
+
+        /// \brief Serves the long polled connections, oldest first, for as long as the stack allows it
+        void serve_waiting_connections();
+
+        /// \brief If the stack has no space, counting the messages that are being sent and could still return to it
+        bool is_stack_full() const;
+
+        boost::asio::io_context io_context_;       ///< The context executing the completion handlers
+        boost::asio::ip::tcp::acceptor acceptor_;  ///< Accepts the new connections
+        boost::asio::steady_timer accept_timer_;   ///< Delays the next accept after an error
+
+        std::stack<Message> message_stack_;           ///< The stack of received messages
+        std::size_t num_messages_being_sent_{0};      ///< The messages popped, but not completely sent yet
+        std::vector<connection_pointer> connections_; ///< The current connections, oldest first (excluding long polled ones)
+        std::deque<connection_pointer> waiting_pops_; ///< The long polled pop connections, oldest first
+        std::deque<WaitingPush> waiting_pushes_;      ///< The long polled push connections, oldest first
+
+        std::size_t max_message_stack_size_;                ///< The maximum size of \ref message_stack_
+        std::size_t max_num_connections_;                   ///< The maximum size of \ref connections_
+        std::chrono::milliseconds expired_connection_time_; ///< The time after which a connection can be dropped
     };
 
 } // namespace stack_server

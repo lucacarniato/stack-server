@@ -1,181 +1,126 @@
-#include <chrono>
-#include <stack>
-
-#include <boost/asio.hpp>
-#include <boost/bind/bind.hpp>
-#include <boost/enable_shared_from_this.hpp>
-#include <boost/thread/mutex.hpp>
-
 #include "TCPConnection.hpp"
-#include "Utils.hpp"
+
+#include <utility>
 
 using namespace stack_server;
 
-void TCPConnection::read_request_header()
+TCPConnection::connection_pointer TCPConnection::create(boost::asio::ip::tcp::socket socket)
 {
-    // read the header
-    boost::system::error_code error_code;
-    boost::asio::read(socket_, boost::asio::buffer(connection_buffer_.data(), 1), error_code);
-
-    // read the request type
-    const auto is_push_request = (connection_buffer_[0] & 128) == 0;
-    const auto is_pop_request = (connection_buffer_[0] & 128) == 128;
-
-    if (is_push_request)
-    {
-        payload_size_ = compute_int_from_byte(connection_buffer_[0]);
-        request_type_ = RequestType::Push;
-    }
-    else if (is_pop_request)
-    {
-        request_type_ = RequestType::Pop;
-    }
+    return connection_pointer(new TCPConnection(std::move(socket)));
 }
 
-void TCPConnection::handle_request()
+TCPConnection::TCPConnection(boost::asio::ip::tcp::socket socket)
+    : socket_(std::move(socket)),
+      linger_timer_(socket_.get_executor()),
+      start_time_(std::chrono::steady_clock::now())
 {
-    if (request_type_ == RequestType::Push)
-    {
-        async_read_payload_and_push_message();
-    }
-    if (request_type_ == RequestType::Pop)
-    {
-        async_write_payload_and_pop_message();
-    }
 }
 
-void TCPConnection::write_busy_state_response()
+void TCPConnection::async_read_request(request_handler handler)
 {
-    boost::system::error_code error_code;
-    std::vector<unsigned char> connection_buffer(1, 0xFF);
-    boost::asio::write(socket_, boost::asio::buffer(connection_buffer, 1), error_code);
-    socket_.close();
+    request_.resize(1);
+    boost::asio::async_read(
+        socket_, boost::asio::buffer(request_),
+        [self = shared_from_this(), handler = std::move(handler)](const boost::system::error_code& header_error, std::size_t) mutable
+        {
+            if (header_error)
+            {
+                handler(header_error, RequestType::None, {});
+                return;
+            }
+
+            // The most significant bit selects the request type, the other seven are the payload size of a push
+            const auto header = self->request_.front();
+            if ((header & 0x80) != 0)
+            {
+                handler({}, RequestType::Pop, {});
+                return;
+            }
+
+            const std::size_t payload_size = header & 0x7F;
+            self->request_.resize(1 + payload_size);
+            boost::asio::async_read(
+                self->socket_, boost::asio::buffer(self->request_.data() + 1, payload_size),
+                [self, handler = std::move(handler)](const boost::system::error_code& payload_error, std::size_t)
+                {
+                    handler(payload_error, RequestType::Push, std::move(self->request_));
+                });
+        });
 }
 
-double TCPConnection::get_seconds_from_start_connection() const
+void TCPConnection::async_write_response(Message response, write_handler handler)
 {
-    const auto current_time = std::chrono::steady_clock::now();
-    const auto seconds_from_start = std::chrono::duration_cast<std::chrono::milliseconds>(current_time - start_connection_time_).count() / 1000.0;
-    return seconds_from_start;
+    response_ = std::move(response);
+    boost::asio::async_write(
+        socket_, boost::asio::buffer(response_),
+        [self = shared_from_this(), handler = std::move(handler)](const boost::system::error_code& error_code, std::size_t)
+        {
+            handler(error_code);
+        });
 }
 
-void TCPConnection::set_start_connection_time()
+void TCPConnection::watch_disconnection(std::function<void()> handler)
 {
-    start_connection_time_ = std::chrono::steady_clock::now();
+    disconnection_handler_ = std::move(handler);
+    discard_input();
 }
 
-bool TCPConnection::is_closed()
+void TCPConnection::finish()
 {
-    // server closed the socket
-    if (socket_.is_open() == false)
-    {
-        return true;
-    }
+    disconnection_handler_ = nullptr;
 
-    // client-side by reading
-    std::vector<unsigned char> connection_buffer(1, 0);
-    boost::system::error_code error_code;
-    socket_.non_blocking(true);
-    read(socket_, boost::asio::buffer(connection_buffer.data(), 1), error_code);
+    // Closing a socket with unread input resets the connection, and the client could lose the response.
+    // Send the end of the stream first, then discard the input until the client closes or the time is over.
+    boost::system::error_code ignored;
+    socket_.shutdown(boost::asio::ip::tcp::socket::shutdown_send, ignored);
 
-    // if error, the client closed the connection and the read generate one of these errors
-    if (error_code.value() == boost::asio::error::would_block ||
-        error_code.value() == boost::asio::error::shut_down ||
-        error_code.value() == boost::asio::error::timed_out)
-    {
-        socket_.non_blocking(false);
-        return true;
-    }
-    // else connection is still opened
-    socket_.non_blocking(false);
-    return false;
+    linger_timer_.expires_after(linger_time);
+    linger_timer_.async_wait(
+        [self = shared_from_this()](const boost::system::error_code& error_code)
+        {
+            if (!error_code)
+            {
+                self->close();
+            }
+        });
+    discard_input();
 }
 
-void TCPConnection::read_payload_and_push_message()
+void TCPConnection::close()
 {
-    boost::system::error_code error_code;
-    read(socket_, boost::asio::buffer(connection_buffer_.data() + 1, payload_size_), error_code);
-    message_stack_.emplace(connection_buffer_.begin(), connection_buffer_.begin() + payload_size_ + 1);
-    write_valid_response();
+    disconnection_handler_ = nullptr;
+    linger_timer_.cancel();
+    boost::system::error_code ignored;
+    socket_.close(ignored);
 }
 
-void TCPConnection::write_payload_and_pop_message()
+std::chrono::steady_clock::duration TCPConnection::age() const
 {
-    boost::system::error_code error_code;
-    write(socket_, boost::asio::buffer(message_stack_.top(), message_stack_.top().size()), error_code);
-    message_stack_.pop();
-    write_valid_response();
+    return std::chrono::steady_clock::now() - start_time_;
 }
 
-TCPConnection::TCPConnection(boost::asio::io_service& io_service,
-                             std::stack<std::vector<unsigned char>>& message_stack,
-                             std::vector<connection_pointer>& long_pop_polled_connections,
-                             std::vector<connection_pointer>& long_push_polled_connections)
-    : io_service_{io_service},
-      strand_(io_service_),
-      socket_(io_service_),
-      message_stack_(message_stack),
-      long_pop_polled_connections_(long_pop_polled_connections),
-      long_push_polled_connections_(long_push_polled_connections)
+void TCPConnection::discard_input()
 {
-    connection_buffer_.resize(buffer_size);
-}
-
-void TCPConnection::async_read_payload_and_push_message()
-{
-    boost::system::error_code error_code;
-
-    async_read(socket_, boost::asio::buffer(connection_buffer_.data() + 1, payload_size_),
-               bind_executor(strand_, boost::bind(&TCPConnection::handle_push_request, shared_from_this(), error_code)));
-}
-
-void TCPConnection::handle_push_request(const boost::system::error_code& error_code)
-{
-    if (error_code)
+    if (is_discarding_)
     {
         return;
     }
-    message_stack_.emplace(connection_buffer_.begin(), connection_buffer_.begin() + payload_size_ + 1);
-
-    // now at least one message is in the message stack, so we can process the oldest long_pop_polled_connections_
-    if (long_pop_polled_connections_.empty() == false)
-    {
-        long_pop_polled_connections_.front()->write_payload_and_pop_message();
-        long_pop_polled_connections_.erase(long_pop_polled_connections_.begin());
-    }
-
-    write_valid_response();
-}
-
-void TCPConnection::async_write_payload_and_pop_message()
-{
-    boost::system::error_code error_code;
-    async_write(socket_, boost::asio::buffer(message_stack_.top().data(), message_stack_.top().size()),
-                bind_executor(strand_, boost::bind(&TCPConnection::handle_pop_request, shared_from_this(),
-                                                   error_code)));
-}
-
-void TCPConnection::handle_pop_request(const boost::system::error_code& error_code)
-{
-    if (error_code)
-    {
-        return;
-    }
-    message_stack_.pop();
-
-    // now at least one message is removed from the message stack, so we can process the oldest long_push_polled_connections_
-    if (long_pop_polled_connections_.empty() == false)
-    {
-        long_push_polled_connections_.front()->read_payload_and_push_message();
-        long_push_polled_connections_.erase(long_push_polled_connections_.begin());
-    }
-    write_valid_response();
-}
-
-void TCPConnection::write_valid_response()
-{
-    boost::system::error_code error_code;
-    std::vector<unsigned char> connection_buffer(1, 0);
-    boost::asio::write(socket_, boost::asio::buffer(connection_buffer, 1), error_code);
-    socket_.close();
+    is_discarding_ = true;
+    socket_.async_read_some(
+        boost::asio::buffer(discarded_),
+        [self = shared_from_this()](const boost::system::error_code& error_code, std::size_t)
+        {
+            self->is_discarding_ = false;
+            if (!error_code)
+            {
+                self->discard_input();
+                return;
+            }
+            const auto handler = std::exchange(self->disconnection_handler_, nullptr);
+            self->close();
+            if (handler)
+            {
+                handler();
+            }
+        });
 }

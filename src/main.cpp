@@ -1,24 +1,21 @@
-﻿#include <iostream>
-
-#include <boost/asio.hpp>
+#include <chrono>
+#include <exception>
+#include <iostream>
 
 #include "TCPServer.hpp"
-
-using namespace stack_server;
 
 int main()
 {
     try
     {
-        TCPServer server(8080, 100, 100, 10);
+        stack_server::TCPServer server(8080, 100, 100, std::chrono::seconds(10));
         server.start();
     }
-    catch (std::exception& e)
+    catch (const std::exception& e)
     {
         std::cerr << e.what() << std::endl;
-        return -1;
+        return 1;
     }
 
     return 0;
 }
-
